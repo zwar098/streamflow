@@ -656,6 +656,7 @@ class StreamCheckerService(CheckerOperationsMixin):
         queue_entry_token: Optional[int] = None,
         expected_progress_generation: Optional[int] = None,
         probe_only: bool = False,
+        preflight_context: Optional[Dict] = None,
     ):
         """Check and reorder streams for a specific channel.
 
@@ -732,6 +733,7 @@ class StreamCheckerService(CheckerOperationsMixin):
                 queue_entry_token=queue_entry_token,
                 expected_progress_generation=progress_generation,
                 probe_only=probe_only,
+                **({'preflight_context': preflight_context} if preflight_context is not None else {}),
             )
         else:
             # Keep the user-visible sequential mode while retaining the same
@@ -752,6 +754,7 @@ class StreamCheckerService(CheckerOperationsMixin):
                 queue_entry_token=queue_entry_token,
                 expected_progress_generation=progress_generation,
                 probe_only=probe_only,
+                **({'preflight_context': preflight_context} if preflight_context is not None else {}),
             )
 
 

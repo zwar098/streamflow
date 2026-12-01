@@ -37,6 +37,7 @@ class CheckerConcurrentChannelMixin:
         queue_entry_token: Optional[int] = None,
         expected_progress_generation: Optional[int] = None,
         probe_only: bool = False,
+        preflight_context: Optional[Dict] = None,
     ):
         """Check and reorder streams for a specific channel using parallel thread pool.
 
@@ -107,6 +108,7 @@ class CheckerConcurrentChannelMixin:
         stream_limit = 0
         profile_stream_limit = 0
         group_id = None
+        provider_stream_limit = 0
         allow_revive = True
         grace_period = False
         loop_check_enabled = False
@@ -161,6 +163,7 @@ class CheckerConcurrentChannelMixin:
             if profile:
                 profile_stream_checking = profile.get('stream_checking', {})
                 profile_stream_limit = profile_stream_checking.get('stream_limit', 0)
+                provider_stream_limit = profile_stream_checking.get('provider_stream_limit', 0)
                 allow_revive = profile_stream_checking.get('allow_revive', True)
                 priority_m3u_ids = profile_stream_checking.get('m3u_priority', [])
                 priority_mode = profile_stream_checking.get('m3u_priority_mode', 'absolute')
@@ -380,13 +383,29 @@ class CheckerConcurrentChannelMixin:
 
             logger.info(f"Found {len(streams)} streams for channel {channel_name}")
 
-            # Check if channel has active viewers or if its playlist has reached max concurrent streams
+            reuse_check = None
+            if run_mode == 'teamarr_preflight' and preflight_context is not None:
+                from apps.stream.teamarr_preflight_service import get_teamarr_preflight_service
+                from apps.core.provider_profile_access import checking_accounts
+                reuse_accounts = checking_accounts(udi, udi.get_m3u_accounts())
+                reuse_check = get_teamarr_preflight_service().prepare_stream_reuse(
+                    preflight_context, channel=channel_data, streams=streams,
+                    profile=profile, analysis_config=self.config.get('stream_analysis', {}),
+                    accounts=reuse_accounts,
+                    is_good=lambda source: not self._is_stream_dead(source, channel_id, _threshold_config)[0],
+                    is_dead=lambda stream: self._preflight_source_is_dead(stream, udi, reuse_accounts),
+                )
+                if reuse_check is not None:
+                    target_stream_ids = reuse_check.target_ids
+            probe_candidates = (streams if reuse_check is None else
+                                [item for item in streams if item['id'] in reuse_check.target_ids])
+            # Capacity guards apply only to sources that will actually be opened.
             limit_check_result = self._check_channel_limits(
                 channel_id,
                 channel_name,
-                streams,
+                probe_candidates,
                 provider_limit_override=provider_limit_override,
-            )
+            ) if probe_candidates else None
             if limit_check_result is not None:
                 self._complete_channel_check(
                     channel_id,
@@ -456,7 +475,9 @@ class CheckerConcurrentChannelMixin:
                 return build_inspection(
                     streams=streams, analyzed=analyzed,
                     skipped=active_viewer_skipped_streams + [
-                        {'id': item['id'], 'reason': 'cached_measurement'}
+                        {'id': item['id'], 'reason': (
+                            'known_good_reused' if reuse_check is not None and item['id'] in reuse_check.reused
+                            else 'cached_measurement')}
                         for item in streams_already_checked
                     ],
                     checked_ids={item['id'] for item in streams_to_check},
@@ -524,87 +545,19 @@ class CheckerConcurrentChannelMixin:
                 else:
                     logger.info(f"All {len(streams)} streams have been recently checked (within 2h immunity), using cached scores")
 
-                    # Optimization: Skip check entirely if all conditions are met:
-                    # 1. No new streams to analyze (all have been checked)
-                    # 2. Stream count matches previous check (no additions/deletions)
-                    # 3. Set of stream IDs is identical (no stream replacements)
-                    previous_stream_count = len(checked_stream_ids)
-                    current_stream_count = len(current_stream_ids)
-
-                    if (current_stream_count == previous_stream_count and
-                        set(current_stream_ids) == set(checked_stream_ids)):
-                        logger.info(f"Channel {channel_name} unchanged since last check - skipping reorder")
-                        # Update timestamp but keep existing checked_stream_ids
-                        self._complete_channel_check(
-                            channel_id,
-                            lambda: self.update_tracker.mark_channel_checked(
-                                channel_id,
-                                stream_count=current_stream_count,
-                                checked_stream_ids=checked_stream_ids
-                            ),
-                            queue_entry_token=queue_entry_token,
-                        )
-                        # Best effort to reconstruct stats for skipped/cached streams
-                        cached_stats = []
-                        for s in streams_already_checked:
-                            # Try to find existing stats if available in stream object
-                            # Otherwise use placeholders
-                            extracted_stats = extract_stream_stats(s)
-                            formatted_stats = format_stream_stats_for_display(extracted_stats)
-
-                            cached_for_score = {
-                                'stream_id': s.get('id'),
-                                'stream_name': s.get('name'),
-                                'stream_url': s.get('url'),
-                                'bitrate_kbps': extracted_stats.get('bitrate_kbps'),
-                                'scoring_bitrate_kbps': (
-                                    self._previous_stream_bitrate(s)
-                                    if extracted_stats.get('bitrate_kbps') is None
-                                    else None
-                                ),
-                                'resolution': extracted_stats.get('resolution'),
-                                'fps': extracted_stats.get('fps'),
-                                'video_codec': extracted_stats.get('video_codec'),
-                                'audio_codec': extracted_stats.get('audio_codec'),
-                                'hdr_format': extracted_stats.get('hdr_format'),
-                                'status': 'cached'
-                            }
-
-                            temp_score = self._calculate_stream_score(cached_for_score, priority_m3u_ids, priority_mode, scoring_weights)
-
-                            stat = {
-                                'stream_id': s.get('id'),
-                                'stream_name': s.get('name'),
-                                'resolution': formatted_stats['resolution'],
-                                'fps': formatted_stats['fps'],
-                                'video_codec': formatted_stats['video_codec'],
-                                'bitrate': formatted_stats['bitrate'],
-                                'm3u_account': self._get_m3u_account_name(s.get('id'), udi) if hasattr(self, '_get_m3u_account_name') else 'N/A',
-                                'score': temp_score
-                            }
-                            cached_stats.append(stat)
-
-                        return {
-                            'dead_streams_count': 0,
-                            'revived_streams_count': 0,
-                            'dead_streams': [],
-                            'revived_streams': [],
-                            'skipped_streams_count': len(streams_already_checked) + len(active_viewer_skipped_streams),
-                            'skipped_streams': (
-                                [{'id': s['id'], 'name': s.get('name', f"Stream {s['id']}")} for s in streams_already_checked]
-                                + active_viewer_skipped_streams
-                            ),
-                            'preflight_inspection': inspection_result([]),
-                            'checked_streams': cached_stats
-                        }
-                    else:
-                        logger.info(f"Channel composition changed (prev: {previous_stream_count}, curr: {current_stream_count}) - will reorder")
+                    # Reuse measurements, but always apply the current profile's
+                    # ranking and limits to the complete assignment. An unchanged
+                    # source list does not imply unchanged selection policy.
 
             # Streams that are actively analyzed in this pass. Used to gate
             # dead_stream_ids mutations — only streams checked in THIS pass may
             # be added to dead_stream_ids. Unchecked streams retain their tracker
             # state unchanged until a future run evaluates them directly.
             checked_stream_id_set = {s['id'] for s in streams_to_check}
+            if reuse_check is not None and force_check and (
+                force_check_override is None or owned_force_generation is not None
+            ):
+                self.update_tracker.clear_force_check(channel_id, expected_generation=owned_force_generation)
 
             # Get configuration for analysis
             analysis_params = self.config.get('stream_analysis', {})
@@ -624,7 +577,7 @@ class CheckerConcurrentChannelMixin:
             # inventory. Empty or malformed snapshots must stop this channel
             # before the smart scheduler can invoke an analyzer.
             account_limiter = get_account_limiter()
-            if not self._initialize_provider_probe_account_inventory(
+            if streams_to_check and not self._initialize_provider_probe_account_inventory(
                 udi=udi,
                 limiter=account_limiter,
                 initialize_account_limits=initialize_account_limits,
@@ -635,7 +588,7 @@ class CheckerConcurrentChannelMixin:
                 )
 
             # Initialize smart scheduler with account-aware limiting
-            smart_scheduler = get_smart_scheduler(global_limit=global_limit)
+            smart_scheduler = get_smart_scheduler(global_limit=global_limit) if streams_to_check else None
 
             # Prepare for concurrent execution
             analyzed_streams = []
@@ -758,6 +711,9 @@ class CheckerConcurrentChannelMixin:
                         capacity_transition_lock=stream_statuses_lock,
                         probe_slots=getattr(self, '_preflight_probe_slots', None),
                         ffmpeg_duration=analysis_params.get('ffmpeg_duration', 30),
+                        minimum_probe_completion_percent=_threshold_config.get(
+                            'minimum_probe_completion_percent', 80,
+                        ),
                         timeout=analysis_params.get('timeout', 30),
                         retries=analysis_params.get('retries', 1),
                         retry_delay=analysis_params.get('retry_delay', 10),
@@ -965,82 +921,85 @@ class CheckerConcurrentChannelMixin:
                     analyzed_streams.append(analyzed)
 
 
-                # --- MERGE CACHED STREAMS FOR CORRECT SORTING AND LIMITING ---
-                # Retrieve "cached" streams that weren't analyzed (because they are within immunity period)
-                # We need to include them in the sorting and limiting process to ensure we keep the absolute best streams
-                if streams_already_checked:
-                    cached_analyzed_streams = []
-                    logger.info(f"Re-integrating {len(streams_already_checked)} cached streams for global sorting/limiting")
+            # --- MERGE CACHED STREAMS FOR CORRECT SORTING AND LIMITING ---
+            # Retrieve "cached" streams that weren't analyzed (because they are within immunity period)
+            # We need to include them in the sorting and limiting process to ensure we keep the absolute best streams
+            if streams_already_checked:
+                cached_analyzed_streams = []
+                logger.info(f"Re-integrating {len(streams_already_checked)} cached streams for global sorting/limiting")
 
-                    for stream in streams_already_checked:
-                        stream_id = stream['id']
-                        # Reconstruct a minimal 'analyzed' object from stored stats
-                        # This allows standard scoring and sorting logic to work
-                        stream_stats = stream.get('stream_stats')
-                        if stream_stats is None:
+                for stream in streams_already_checked:
+                    stream_id = stream['id']
+                    # Reconstruct a minimal 'analyzed' object from stored stats
+                    # This allows standard scoring and sorting logic to work
+                    stream_stats = stream.get('stream_stats')
+                    if stream_stats is None:
+                        stream_stats = {}
+                    elif isinstance(stream_stats, str):
+                        try:
+                            stream_stats = json.loads(stream_stats)
+                        except:
                             stream_stats = {}
-                        elif isinstance(stream_stats, str):
-                            try:
-                                stream_stats = json.loads(stream_stats)
-                            except:
-                                stream_stats = {}
 
-                        extracted_cached_stats = extract_stream_stats(stream)
-                        current_cached_bitrate = extracted_cached_stats.get(
-                            'bitrate_kbps'
-                        )
+                    extracted_cached_stats = extract_stream_stats(stream)
+                    current_cached_bitrate = extracted_cached_stats.get(
+                        'bitrate_kbps'
+                    )
 
-                        # Map stored stats back to analysis keys. A bitrate kept
-                        # in Dispatcharr beside an incomplete marker is ranking
-                        # history only, never the current cached measurement.
-                        cached_analyzed = {
-                            'stream_id': stream_id,
-                            'stream_url': stream.get('url'),
-                            'stream_name': stream.get('name'),
-                            'bitrate_kbps': current_cached_bitrate,
-                            'scoring_bitrate_kbps': (
-                                self._previous_stream_bitrate(stream)
-                                if current_cached_bitrate is None
-                                else None
-                            ),
-                            'resolution': stream_stats.get('resolution', 'N/A'),
-                            'fps': stream_stats.get('source_fps', 0),
-                            'video_codec': stream_stats.get('video_codec', 'N/A'),
-                            'audio_codec': stream_stats.get('audio_codec', 'N/A'),
-                            'hdr_format': stream_stats.get('hdr_format'),
-                            'blank_probe_ran': stream_stats.get('blank_probe_ran', False),
-                            'blank_detected': stream_stats.get('blank_detected', False),
-                            'blank_duration_secs': stream_stats.get('blank_duration_secs'),
-                            'blank_ratio': stream_stats.get('blank_ratio'),
-                            'freeze_probe_ran': stream_stats.get('freeze_probe_ran', False),
-                            'freeze_detected': stream_stats.get('freeze_detected', False),
-                            'freeze_duration_secs': stream_stats.get('freeze_duration_secs'),
-                            'freeze_ratio': stream_stats.get('freeze_ratio'),
-                            'status': 'cached',
-                            'channel_id': channel_id,
-                            'channel_name': channel_name,
-                            'score': 0.0 # Will be calculated below
-                        }
-                        for field in (
-                            'quality_reason',
-                            'quality_reason_detail',
-                            'quality_reason_context',
-                        ):
-                            if field in stream_stats:
-                                cached_analyzed[field] = stream_stats.get(field)
-                        self._copy_bitrate_recheck_report_fields(
-                            cached_analyzed,
-                            stream_stats,
-                        )
+                    # Map stored stats back to analysis keys. A bitrate kept
+                    # in Dispatcharr beside an incomplete marker is ranking
+                    # history only, never the current cached measurement.
+                    cached_analyzed = {
+                        'stream_id': stream_id,
+                        'stream_url': stream.get('url'),
+                        'stream_name': stream.get('name'),
+                        'bitrate_kbps': current_cached_bitrate,
+                        'scoring_bitrate_kbps': (
+                            self._previous_stream_bitrate(stream)
+                            if current_cached_bitrate is None
+                            else None
+                        ),
+                        'resolution': stream_stats.get('resolution', 'N/A'),
+                        'fps': stream_stats.get('source_fps', 0),
+                        'video_codec': stream_stats.get('video_codec', 'N/A'),
+                        'audio_codec': stream_stats.get('audio_codec', 'N/A'),
+                        'hdr_format': stream_stats.get('hdr_format'),
+                        'blank_probe_ran': stream_stats.get('blank_probe_ran', False),
+                        'blank_detected': stream_stats.get('blank_detected', False),
+                        'blank_duration_secs': stream_stats.get('blank_duration_secs'),
+                        'blank_ratio': stream_stats.get('blank_ratio'),
+                        'freeze_probe_ran': stream_stats.get('freeze_probe_ran', False),
+                        'freeze_detected': stream_stats.get('freeze_detected', False),
+                        'freeze_duration_secs': stream_stats.get('freeze_duration_secs'),
+                        'freeze_ratio': stream_stats.get('freeze_ratio'),
+                        'status': 'cached',
+                        'channel_id': channel_id,
+                        'channel_name': channel_name,
+                        'score': 0.0 # Will be calculated below
+                    }
+                    for field in (
+                        'quality_reason',
+                        'quality_reason_detail',
+                        'quality_reason_context',
+                    ):
+                        if field in stream_stats:
+                            cached_analyzed[field] = stream_stats.get(field)
+                    self._copy_bitrate_recheck_report_fields(
+                        cached_analyzed,
+                        stream_stats,
+                    )
 
-                        # Calculate score using CURRENT profile weights
-                        score = self._calculate_stream_score(cached_analyzed, priority_m3u_ids, priority_mode, scoring_weights)
-                        cached_analyzed['score'] = score
-                        cached_analyzed_streams.append(cached_analyzed)
+                    if reuse_check is not None and stream_id in reuse_check.reused:
+                        cached_analyzed['measurement_checked_at'] = reuse_check.checked_at(stream_id)
 
-                    # Merge cached streams with newly analyzed streams
-                    analyzed_streams.extend(cached_analyzed_streams)
-                    logger.info(f"Merged {len(cached_analyzed_streams)} cached streams with {len(results)} new results. Total candidates: {len(analyzed_streams)}")
+                    # Calculate score using CURRENT profile weights
+                    score = self._calculate_stream_score(cached_analyzed, priority_m3u_ids, priority_mode, scoring_weights)
+                    cached_analyzed['score'] = score
+                    cached_analyzed_streams.append(cached_analyzed)
+
+                # Merge cached streams with newly analyzed streams
+                analyzed_streams.extend(cached_analyzed_streams)
+                logger.info(f"Merged {len(cached_analyzed_streams)} cached streams with {len(results)} new results. Total candidates: {len(analyzed_streams)}")
 
                 logger.info(f"Completed smart parallel analysis of {len(results)} streams with account-aware limits")
 
@@ -1131,17 +1090,20 @@ class CheckerConcurrentChannelMixin:
 
             analyzed_streams.sort(key=lambda x: x['sort_key'])
 
+            reuse_candidates = list(analyzed_streams) if reuse_check is not None else []
             # Retain all evaluated candidates for preflight diagnostics before filtering.
             inspection_candidates = list(analyzed_streams) if run_mode == 'teamarr_preflight' else []
             if run_mode == 'teamarr_preflight':
                 included_ids = {item.get('stream_id') for item in inspection_candidates}
                 inspection_candidates.extend(item for item in results if item.get('stream_id') not in included_ids)
 
-            # Apply stream limit if configured in profile
-            if stream_limit > 0 and len(analyzed_streams) > stream_limit:
-                removed_count = len(analyzed_streams) - stream_limit
-                logger.info(f"Applying profile stream limit: Keeping top {stream_limit} streams, removing {removed_count}")
-                analyzed_streams = analyzed_streams[:stream_limit]
+            # Apply profile limits to the full ranked candidate list before any
+            # global truncation can discard streams from other providers.
+            analyzed_streams = self._select_profile_streams(
+                analyzed_streams, streams, current_stream_ids,
+                protected_active_stream_ids, stream_limit, provider_stream_limit,
+                dead_stream_ids if dead_stream_removal_enabled else set(),
+            )
 
             report_analyzed_streams = list(analyzed_streams)
 
@@ -1219,6 +1181,9 @@ class CheckerConcurrentChannelMixin:
                     reordered_ids,
                     stream_limit,
                     protected_active_stream_ids,
+                    provider_stream_limit=provider_stream_limit,
+                    stream_provider_ids={item['id']: self._get_stream_m3u_account_id(item)
+                                         for item in streams},
                 )
 
                 write_back_valid_stream_ids = self._build_write_back_valid_stream_ids(
@@ -1484,6 +1449,14 @@ class CheckerConcurrentChannelMixin:
                 ),
                 queue_entry_token=queue_entry_token,
             )
+
+            if reuse_check is not None:
+                authorized, _ = self._run_channel_side_effect_if_authorized(
+                    channel_id, queue_entry_token,
+                    lambda: reuse_check.finish(reuse_candidates, checked_stream_id_set, dead_stream_ids),
+                )
+                if not authorized:
+                    return self._abort_channel_check(channel_id, channel_name, queue_entry_token=queue_entry_token)
 
             blank_streams_count = self._count_checked_stream_status(
                 {'checked_streams': stream_stats},

@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from apps.core.log_sanitizer import stream_ref
 from apps.stream.quality_report_fields import VISUAL_PROBE_REPORT_FIELDS
+from apps.stream.preflight_inspection import public_inspection
 from apps.core.stream_stats_utils import extract_stream_stats, format_stream_stats_for_display, calculate_channel_averages
 from .refresh_scope import _resolve_single_channel_m3u_refresh_scope
 
@@ -27,6 +28,7 @@ class CheckerSingleChannelMixin:
         _operation_already_reserved: bool = False,
         _queue_force_check_generation: Optional[int] = None,
         _queue_entry_token: Optional[int] = None,
+        preflight_context: Optional[Dict] = None,
     ) -> Dict:
         """Check a single channel immediately and return results.
 
@@ -314,7 +316,9 @@ class CheckerSingleChannelMixin:
 
             # Check if channel has active viewers or if its playlist has reached max concurrent streams
             current_streams = self._checker_fetch_channel_streams(channel_id)
-            if current_streams:
+            # Automatic reuse selects probe candidates after the authoritative
+            # channel refresh. Its inner checker enforces limits on that subset.
+            if current_streams and preflight_context is None:
                 limit_check_result = self._check_channel_limits(
                     channel_id,
                     channel_name,
@@ -861,6 +865,8 @@ class CheckerSingleChannelMixin:
                 _check_kwargs['force_check_generation'] = (
                     _queue_force_check_generation
                 )
+                if preflight_context is not None:
+                    _check_kwargs['preflight_context'] = preflight_context
                 if _queue_entry_token is not None:
                     _check_kwargs['queue_entry_token'] = _queue_entry_token
                 if probe_only:
@@ -966,6 +972,12 @@ class CheckerSingleChannelMixin:
                 'stream_details': [],
                 'skipped_streams': check_result.get('skipped_streams', []) if checking_enabled else [],
             }
+            if checking_enabled and profile_progress_context.get('run_mode') == 'teamarr_preflight':
+                # Keep the bounded public snapshot, including removed candidates and
+                # original measurement times, with the changelog's channel stats.
+                inspection = public_inspection(check_result.get('preflight_inspection'))
+                if inspection is not None:
+                    check_stats['preflight_inspection'] = inspection
 
             # Sort streams by persisted quality_score descending so the
             # highest-ranked streams (including any that were loop-probed)
