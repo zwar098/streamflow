@@ -191,13 +191,12 @@ class TestRegexMatchingIntegration(unittest.TestCase):
 
         with patch('apps.automation.scheduling_service.fetch_data_from_url') as mock_fetch, \
                 patch('apps.automation.scheduling_service.post_request') as mock_post:
-            mock_fetch.side_effect = [first_page, second_page, {'data': []}, []]
+            mock_fetch.side_effect = [first_page, second_page, {'data': []}]
             mock_post.return_value.json.return_value = []
             result = self.service.match_programs_to_rules(force_refresh=True)
 
         self.assertEqual(result['created'], 2)
-        # Two program pages, the grid, and the EPG data entries.
-        self.assertEqual(mock_fetch.call_count, 4)
+        self.assertEqual(mock_fetch.call_count, 3)
         self.assertEqual(
             [event['program_title'] for event in self.service.get_scheduled_events()],
             ['Live: MLB', 'Live: MLB'],
@@ -349,82 +348,89 @@ class TestRegexMatchingIntegration(unittest.TestCase):
 
         with patch('apps.automation.scheduling_service.fetch_data_from_url') as mock_fetch, \
                 patch('apps.automation.scheduling_service.post_request') as mock_post:
-            mock_fetch.side_effect = [programs_payload, grid_payload, []]
+            mock_fetch.side_effect = [programs_payload, grid_payload]
             mock_post.return_value.json.return_value = []
             result = self.service.match_programs_to_rules(force_refresh=True)
 
         events = self.service.get_scheduled_events()
         self.assertEqual(result['created'], 1)
-        self.assertEqual(mock_fetch.call_count, 3)
+        self.assertEqual(mock_fetch.call_count, 2)
         self.assertEqual(events[0]['program_title'], 'Live: MLB')
 
-    def test_match_programs_finds_epg_entry_known_only_by_epg_data_id(self):
-        """A channel whose own tvg_id differs from its EPG entry's still gets its guide.
+    def _redzone_channels(self):
+        channels = {
+            1: {'id': 1, 'name': 'NFL RedZone', 'tvg_id': 'nflnetwork.us',
+                'epg_data_id': 4152794, 'logo_id': None},
+            2: {'id': 2, 'name': 'NFL Network', 'tvg_id': 'nflnetwork.us',
+                'epg_data_id': 4152795, 'logo_id': None},
+        }
+        self.mock_udi.return_value.get_channel_by_id.side_effect = channels.get
 
-        Regression: channel "NFL RedZone" had tvg_id ``nflnetwork.us`` and EPG data
-        4152794, whose programs carry tvg_id ``65025``. Only the current program
-        (matched by channel uuid) was found, so later programs never matched.
-        """
+    def _program(self, title, hours, tvg_id, channel_ids):
         now = datetime.now(timezone.utc)
-        self.mock_udi.return_value.get_channel_by_id.return_value = {
-            'id': 1,
-            'name': 'NFL RedZone',
-            'tvg_id': 'nflnetwork.us',
-            'epg_data_id': 4152794,
-            'logo_id': None,
+        return {
+            'id': hash((title, hours)) & 0xFFFFFF,
+            'title': title,
+            'start_time': (now + timedelta(hours=hours)).isoformat(),
+            'end_time': (now + timedelta(hours=hours + 1)).isoformat(),
+            'tvg_id': tvg_id,
+            'channels': [{'id': cid, 'name': f'Channel {cid}'} for cid in channel_ids],
         }
-        upcoming = {
-            'title': 'NFL RedZone',
-            'start_time': (now + timedelta(hours=3)).isoformat(),
-            'end_time': (now + timedelta(hours=9)).isoformat(),
-            'tvg_id': '65025',
-        }
-        epg_entries = [
-            {'id': 4152794, 'tvg_id': '65025', 'name': 'NFL RedZone', 'epg_source': 3},
-            {'id': 77, 'tvg_id': 'unrelated', 'name': 'Other', 'epg_source': 3},
-        ]
 
+    def test_mapped_programs_go_only_to_their_channels_despite_a_shared_tvg_id(self):
+        """Guide sources can give two channels' entries the same tvg_id.
+
+        Regression: NFL RedZone and NFL Network programs both carried
+        ``nflnetwork.us``, so each channel got both guides. Dispatcharr's own
+        channel mapping on /programs/search/ results is authoritative.
+        """
+        self._redzone_channels()
+        search_page = [
+            self._program('NFL RedZone', 3, 'nflnetwork.us', [1]),
+            self._program('NFL Live', 4, 'nflnetwork.us', [2]),
+        ]
         with self.service._lock:
             self.service._auto_create_rules = [{
-                'id': 'redzone-rule',
-                'name': 'Redzone Pre-Check',
-                'channel_ids': [1],
-                'regex_pattern': '^NFL RedZone$',
-                'minutes_before': 6,
+                'id': 'redzone-any', 'name': 'RedZone anything', 'channel_ids': [1],
+                'regex_pattern': '^NFL', 'minutes_before': 6,
             }]
 
         with patch('apps.automation.scheduling_service.fetch_data_from_url') as mock_fetch, \
                 patch('apps.automation.scheduling_service.post_request') as mock_post:
-            mock_fetch.side_effect = [[upcoming], {'data': []}, epg_entries]
+            mock_fetch.side_effect = [search_page, {'data': []}]
             mock_post.return_value.json.return_value = []
             result = self.service.match_programs_to_rules(force_refresh=True)
 
         events = self.service.get_scheduled_events()
         self.assertEqual(result['created'], 1)
-        self.assertEqual(events[0]['program_title'], 'NFL RedZone')
-        self.assertTrue(mock_fetch.call_args_list[-1][0][0].endswith('/api/epg/epgdata/'))
+        self.assertEqual([e['program_title'] for e in events], ['NFL RedZone'])
+        self.assertEqual(events[0]['channel_id'], 1)
 
-    def test_epg_data_lookup_failure_keeps_the_old_matching(self):
-        now = datetime.now(timezone.utc)
-        program = {
-            'title': 'Live: MLB',
-            'start_time': (now + timedelta(hours=1)).isoformat(),
-            'end_time': (now + timedelta(hours=4)).isoformat(),
-            'tvg_id': 'test-channel-1',
-        }
+    def test_mapped_program_reaches_its_channel_when_the_tvg_ids_differ(self):
+        """The earlier RedZone case: programs carry 65025, the channel nflnetwork.us."""
+        self._redzone_channels()
         with self.service._lock:
             self.service._auto_create_rules = [{
-                'id': 'mlb-rule', 'name': 'MLB', 'channel_id': 1,
-                'regex_pattern': '^Live: MLB', 'minutes_before': 0,
+                'id': 'redzone-rule', 'name': 'Redzone Pre-Check', 'channel_ids': [1],
+                'regex_pattern': '^NFL RedZone$', 'minutes_before': 6,
             }]
 
         with patch('apps.automation.scheduling_service.fetch_data_from_url') as mock_fetch, \
                 patch('apps.automation.scheduling_service.post_request') as mock_post:
-            mock_fetch.side_effect = [[program], {'data': []}, RuntimeError('epgdata down')]
+            mock_fetch.side_effect = [[self._program('NFL RedZone', 3, '65025', [1])], {'data': []}]
             mock_post.return_value.json.return_value = []
             result = self.service.match_programs_to_rules(force_refresh=True)
 
         self.assertEqual(result['created'], 1)
+        self.assertEqual(self.service.get_scheduled_events()[0]['program_title'], 'NFL RedZone')
+
+    def test_program_identifiers_use_the_mapping_only_when_present(self):
+        mapped = {'tvg_id': 'nflnetwork.us', 'channels': [{'id': 20124, 'name': 'NFL RedZone'}]}
+        unmapped = {'tvg_id': 'nflnetwork.us', 'channels': []}
+
+        self.assertEqual(self.service._program_epg_identifiers(mapped), ['dispatcharr_channel:20124'])
+        self.assertIn('nflnetwork.us', self.service._program_epg_identifiers(unmapped))
+        self.assertIn('nflnetwork.us', self.service._program_epg_identifiers({'tvg_id': 'nflnetwork.us'}))
 
     def test_regex_preview_uses_effective_epg_tvg_id(self):
         """The test popup should use the same effective EPG identity as matching."""
