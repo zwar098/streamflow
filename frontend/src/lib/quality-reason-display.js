@@ -13,6 +13,8 @@ const REASON_LABELS = {
   bitrate_below_threshold: 'Bitrate below threshold',
   fps_below_threshold: 'FPS below threshold',
   score_below_threshold: 'Score below threshold',
+  no_audio_track: 'No audio track detected',
+  silent_audio: 'Silent audio on all tracks',
   viewer_preempted: 'Viewer needed this profile',
   active_viewers: 'Active viewer protection',
   quota_consumed_by_active_viewers: 'Capacity used by active viewers',
@@ -235,6 +237,8 @@ export function getQualityReasonDisplay(stream = {}) {
     || code === 'resolution_height_below_threshold'
   ) {
     detail = formatComparison(context, ' px')
+  } else if (code === 'no_audio_track' && context.video_codec) {
+    detail = `video only (${context.video_codec})`
   } else if (code === 'zero_resolution' && context.actual) {
     detail = String(context.actual)
   } else if (code === 'zero_resolution_dimension') {

@@ -44,10 +44,12 @@ from apps.udi.fetcher import (
     ProxyStatusTransportError,
 )
 from apps.udi.channel_metadata import ChannelMetadataMixin
+from apps.core.monitoring_channels import index_channels
 from apps.core.request_coalescing import SingleFlight
 from apps.udi.cache import UDICache
 from apps.udi.storage import UDIStorage
 from apps.core.auth import _get_auth_headers
+from apps.core.dispatcharr_gate import gate
 from apps.core.provider_profile_access import ProfileAccessCache, checking_account, account_access_reason
 from apps.core.stream_protocols import has_supported_stream_protocol
 
@@ -238,6 +240,7 @@ class UDIManager(ChannelMetadataMixin):
         
         # In-memory caches for faster access
         self._channels_cache: List[Dict[str, Any]] = []
+        self._monitoring_channels = None
         self._streams_cache: List[Dict[str, Any]] = []
         self._channel_groups_cache: List[Dict[str, Any]] = []
         self._logos_cache: List[Dict[str, Any]] = []
@@ -330,6 +333,7 @@ class UDIManager(ChannelMetadataMixin):
             if self._init_in_progress:
                 logger.info("UDI Manager initialization already in progress; waiting for completion")
                 wait_for_existing_init = True
+                existing_generation = self._init_generation
             else:
                 config = get_dispatcharr_config()
                 if not config.is_configured():
@@ -338,9 +342,18 @@ class UDIManager(ChannelMetadataMixin):
                     return False
 
                 self._init_in_progress = True
+                self._init_generation = gate.generation
 
         if wait_for_existing_init:
-            return self._wait_for_initialization_completion(force_refresh=force_refresh)
+            success = self._wait_for_initialization_completion(force_refresh=force_refresh)
+            if force_refresh and existing_generation != gate.generation:
+                # A save during a previous generation needs a fresh fetch. Do
+                # not duplicate work when a second waiter has already started it.
+                with self._lock:
+                    retry = not self._init_in_progress and self._init_generation != gate.generation
+                if retry:
+                    return self.initialize(force_refresh=True)
+            return success
 
         # 2. Fetch fresh data from API (OUTSIDE Lock)
         logger.debug("Fetching fresh data from API...")
@@ -493,6 +506,7 @@ class UDIManager(ChannelMetadataMixin):
 
     def _build_indexes_locked(self) -> None:
         """Build index caches while ``self._lock`` is held by the caller."""
+        self._monitoring_channels = None
         self._channels_by_id = {ch.get('id'): ch for ch in self._channels_cache if ch.get('id') is not None}
         self._streams_by_id = {st.get('id'): st for st in self._streams_cache if st.get('id') is not None}
         self._streams_by_url = {st.get('url'): st for st in self._streams_cache if st.get('url')}
@@ -791,7 +805,8 @@ class UDIManager(ChannelMetadataMixin):
             True only after refresh_all() completed successfully from the Dispatcharr
             network. False during startup before the network refresh finishes.
         """
-        return self._network_ready
+        return (self._network_ready and getattr(self, "_network_generation", gate.generation) == gate.generation
+                and not gate.paused(self.fetcher.base_url))
 
     def is_initialization_pending(self) -> bool:
         """Return True while the startup/live UDI refresh is actively building caches."""
@@ -941,6 +956,14 @@ class UDIManager(ChannelMetadataMixin):
         """
         self._udi_refresh_last_run = ts if ts is not None else datetime.now()
 
+    def get_monitoring_channels(self):
+        """Publish immutable UUID and numeric ID lookups once per channel snapshot."""
+        self._ensure_initialized()
+        with self._lock:
+            if self._monitoring_channels is None:
+                self._monitoring_channels = index_channels(self._deduplicated_channels())
+            return self._monitoring_channels
+
     def get_channels(self) -> List[Dict[str, Any]]:
         """Get all channels.
 
@@ -948,6 +971,9 @@ class UDIManager(ChannelMetadataMixin):
             List of channel dictionaries.
         """
         self._ensure_initialized()
+        return self._deduplicated_channels()
+
+    def _deduplicated_channels(self):
         result: List[Dict[str, Any]] = []
         positions_by_id: Dict[Any, int] = {}
         duplicate_count = 0
@@ -1002,6 +1028,7 @@ class UDIManager(ChannelMetadataMixin):
                         if channel_id not in self._channels_by_id:
                             self._channels_by_id[channel_id] = channel
                             self._channels_cache.append(channel)
+                            self._monitoring_channels = None
                         else:
                             # Already in cache, use the cached version
                             channel = self._channels_by_id[channel_id]
@@ -1285,8 +1312,14 @@ class UDIManager(ChannelMetadataMixin):
             logger.warning("Cannot refresh data: Dispatcharr credentials not configured")
             self._update_init_progress(status='failed', message='Dispatcharr not configured')
             return False
+        generation = gate.generation
         self.fetcher.refresh_config()
-        
+        # Validate once before the parallel fetch wave. A revoked key must not
+        # produce seven simultaneous failures or replace good data with empties.
+        if config.get_auth_mode() == "api_key" and not self.fetcher.test_connection(fresh=True):
+            self._update_init_progress(status='failed', message='Check Dispatcharr access in Settings → Connection')
+            return False
+
         try:
             _refresh_start = datetime.now()
 
@@ -1490,11 +1523,16 @@ class UDIManager(ChannelMetadataMixin):
                             new_profile_to_account[pid] = aid
             new_has_custom = any(st.get('is_custom', False) for st in new_streams)
 
+            if generation != gate.generation:
+                self._update_init_progress(status='failed', message='Dispatcharr access changed during refresh')
+                return False
+
             # Automation is blocked only for the pointer swap — O(1) assignments.
             self.set_automation_busy()
 
             with self._lock:
                 self._channels_cache          = new_channels
+                self._monitoring_channels     = None
                 self._streams_cache           = new_streams
                 self._channel_groups_cache    = new_groups
                 self._logos_cache             = new_logos
@@ -1548,6 +1586,7 @@ class UDIManager(ChannelMetadataMixin):
             self._udi_refresh_last_run = _refresh_end
             # Mark network as ready — distinguishes a live Dispatcharr fetch from
             # a load from SQL storage at startup (which may have stale/empty data).
+            self._network_generation = generation
             self._network_ready = True
             return True
             
@@ -2037,6 +2076,7 @@ class UDIManager(ChannelMetadataMixin):
         """
         with self._lock:
             is_new = channel_id not in self._channels_by_id
+            self._monitoring_channels = None
             self._channels_by_id[channel_id] = channel_data
             if is_new:
                 self._channels_cache.append(channel_data)
@@ -3203,7 +3243,7 @@ class UDIManager(ChannelMetadataMixin):
             payload = {"stream_ids": stream_ids}
 
             logger.info(f"Bulk deleting {len(stream_ids)} streams from Dispatcharr")
-            response = requests.delete(url, headers=headers, json=payload, timeout=30)
+            response = gate.send(requests.delete, url, headers=headers, json=payload, timeout=30)
 
             if response.status_code == 204:
                 logger.info(f"Successfully deleted {len(stream_ids)} streams from Dispatcharr")

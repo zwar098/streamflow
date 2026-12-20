@@ -41,6 +41,8 @@ def create_concurrent_progress(
     streams_by_id,
     total_streams,
     update_run_progress,
+    preview_silence=None,
+    plans=None,
 ):
     """Bind callbacks to existing run values; no copied state or additional locks."""
     self = service
@@ -173,7 +175,13 @@ def create_concurrent_progress(
             completed_count[0] = completed
             if stream_id in stream_statuses:
                 stream_status = dict(stream_statuses[stream_id])
+                if 'provider_check' in result:
+                    stream_status['provider_check'] = dict(result['provider_check'])
                 if result.get('provider_limit_skipped'):
+                    if 'provider_wait_s' in result and 'provider_check' in stream_status:
+                        stream_status['provider_check'] = {
+                            **stream_status['provider_check'], 'wait_s': result['provider_wait_s'],
+                        }
                     reason_detail = result.get('reason_detail')
                     skipped_reason = result.get('skipped_reason') or reason_detail
                     stream_status['status'] = (
@@ -204,18 +212,17 @@ def create_concurrent_progress(
                         result,
                         streams_by_id.get(stream_id),
                     )
-                    temp_score = self._calculate_stream_score(
-                        result,
-                        priority_m3u_ids,
-                        priority_mode,
-                        scoring_weights,
-                    )
                     dead_result = self._is_stream_dead(
                         result,
                         channel_id,
-                        threshold_config=_threshold_config,
+                        threshold_config=plans[stream_id].thresholds if plans else _threshold_config,
                     )
+                    if preview_silence:
+                        dead_result = preview_silence(result, stream_status, dead_result)
                     self._apply_quality_classification(result, dead_result)
+                    temp_score = self._calculate_stream_score(
+                        result, priority_m3u_ids, priority_mode, scoring_weights,
+                    )
                     is_dead, dead_reason = dead_result
                     dead_reason_detail = getattr(
                         dead_result,
@@ -228,6 +235,7 @@ def create_concurrent_progress(
                         {},
                     ) or {}
 
+                    stream_status['audio_codec'] = result.get('audio_codec', 'N/A')
                     if is_dead:
                         stream_status['status'] = (
                             dead_reason
@@ -256,6 +264,7 @@ def create_concurrent_progress(
                             stream_status['quality_reason_detail'] = 'none'
                             stream_status['quality_reason_context'] = {}
                         stream_status['score'] = temp_score
+                        stream_status['score_breakdown'] = result.get('score_breakdown')
                         stream_status['resolution'] = result.get('resolution', '0x0')
                         stream_status['video_codec'] = result.get('video_codec', 'N/A')
                         stream_status['fps'] = result.get('fps', 0)

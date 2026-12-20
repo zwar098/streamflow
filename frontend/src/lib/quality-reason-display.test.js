@@ -292,3 +292,27 @@ describe('Dispatcharr provider profile permissions', () => {
     expect(display.title).toContain(code)
   })
 })
+
+describe('no_audio_track quality reason', () => {
+  it('labels video-only streams with the measured video codec', () => {
+    expect(getQualityReasonDisplay({
+      quality_reason_detail: 'no_audio_track',
+      quality_reason_context: { video_codec: 'h264' },
+    })).toEqual({
+      code: 'no_audio_track',
+      text: 'No audio track detected: video only (h264)',
+      title: 'no_audio_track: video only (h264)',
+    })
+  })
+})
+
+describe('silent audio quality reason', () => {
+  it('distinguishes confirmed failures from missing tracks and report-only detections', () => {
+    expect(getQualityReasonDisplay({ quality_reason_detail: 'silent_audio' })).toMatchObject({
+      code: 'silent_audio', text: 'Silent audio on all tracks',
+    })
+    expect(getQualityReasonDisplay({
+      quality_reason_detail: 'none', silent_audio_detected: true, silent_audio_action: 'report_only',
+    })).toBeNull()
+  })
+})

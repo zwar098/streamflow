@@ -298,7 +298,12 @@ class TestProgressTracking(unittest.TestCase):
             service = StreamCheckerService()
             service._require_quality_check_connectivity = Mock(return_value=None)
 
-            def fake_analyze_stream(stream, *args, **kwargs):
+            # The real scheduler calls the check function with keyword arguments
+            # (stream_url, stream_id, stream_name); map back to the test's streams.
+            seen_streams = {}
+
+            def fake_analyze_stream(*args, stream_id=None, **kwargs):
+                stream = seen_streams[stream_id]
                 return {
                     'stream_id': stream.get('id'),
                     'stream_name': stream.get('name'),
@@ -318,7 +323,11 @@ class TestProgressTracking(unittest.TestCase):
                 scheduler's own timing/capacity machinery."""
 
                 def check_streams_with_limits(self, streams, check_function, **kwargs):
-                    return [check_function(stream) for stream in streams]
+                    seen_streams.update({s['id']: s for s in streams})
+                    return [
+                        check_function(stream_url=s.get('url'), stream_id=s['id'], stream_name=s.get('name'))
+                        for s in streams
+                    ]
 
             fake_scheduler = FakeSmartScheduler()
 
@@ -388,7 +397,12 @@ class TestProgressTracking(unittest.TestCase):
             service = StreamCheckerService()
             service._require_quality_check_connectivity = Mock(return_value=None)
 
-            def fake_analyze_stream(stream, *args, **kwargs):
+            # The real scheduler calls the check function with keyword arguments
+            # (stream_url, stream_id, stream_name); map back to the test's streams.
+            seen_streams = {}
+
+            def fake_analyze_stream(*args, stream_id=None, **kwargs):
+                stream = seen_streams[stream_id]
                 return {
                     'stream_id': stream.get('id'),
                     'stream_name': stream.get('name'),
@@ -403,7 +417,11 @@ class TestProgressTracking(unittest.TestCase):
 
             class FakeSmartScheduler:
                 def check_streams_with_limits(self, streams, check_function, **kwargs):
-                    return [check_function(stream) for stream in streams]
+                    seen_streams.update({s['id']: s for s in streams})
+                    return [
+                        check_function(stream_url=s.get('url'), stream_id=s['id'], stream_name=s.get('name'))
+                        for s in streams
+                    ]
 
             fake_scheduler = FakeSmartScheduler()
 
@@ -472,7 +490,12 @@ class TestProgressTracking(unittest.TestCase):
             service = StreamCheckerService()
             service._require_quality_check_connectivity = Mock(return_value=None)
 
-            def fake_analyze_stream(stream, *args, **kwargs):
+            # The real scheduler calls the check function with keyword arguments
+            # (stream_url, stream_id, stream_name); map back to the test's streams.
+            seen_streams = {}
+
+            def fake_analyze_stream(*args, stream_id=None, **kwargs):
+                stream = seen_streams[stream_id]
                 return {
                     'stream_id': stream.get('id'),
                     'stream_name': stream.get('name'),
@@ -487,7 +510,11 @@ class TestProgressTracking(unittest.TestCase):
 
             class FakeSmartScheduler:
                 def check_streams_with_limits(self, streams, check_function, **kwargs):
-                    return [check_function(stream) for stream in streams]
+                    seen_streams.update({s['id']: s for s in streams})
+                    return [
+                        check_function(stream_url=s.get('url'), stream_id=s['id'], stream_name=s.get('name'))
+                        for s in streams
+                    ]
 
             fake_scheduler = FakeSmartScheduler()
 
